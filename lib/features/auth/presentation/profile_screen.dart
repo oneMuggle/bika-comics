@@ -13,10 +13,28 @@ import '../domain/auth_state.dart';
 import '../../comic/domain/comment_model.dart';
 
 /// 我的评论 Provider (GET /users/my-comments)
+///
+/// 第六十三批：把当前登录用户传给 Repository，以便在客户端补上 `_user`
+/// （桌面端 `comment_widget.py:181` 的 `info["_user"] = User().userInfo`）。
 final myCommentsProvider =
     FutureProvider.family<List<Comment>, int>((ref, page) async {
   final repo = ref.read(userRepositoryProvider);
-  return await repo.getMyComments(page: page);
+  final auth = ref.read(authStateProvider);
+  final user = auth.user;
+  return await repo.getMyComments(
+    page: page,
+    currentUser: user == null
+        ? null
+        : {
+            '_id': user.id,
+            'name': user.name,
+            'avatar': user.avatar,
+            'level': user.level,
+            'title': '',
+            'character': '',
+            'slogan': '',
+          },
+  );
 });
 
 /// 个人中心页

@@ -7,10 +7,177 @@ import '../data/comic_repository.dart';
 import '../domain/comment_model.dart';
 
 /// 评论 Provider
-final commentsProvider = FutureProvider.family<List<Comment>, String>((ref, comicId) async {
-  final repo = ref.read(comicRepositoryProvider);
-  return repo.getComments(comicId);
+///
+/// 第六十三批：改为持有**完整分页状态**（当前页 / 总页数 / 置顶评论），
+/// 以支持「加载下一页」与置顶评论展示。
+/// 桌面端 `comment_widget.py:150-153`（`LoadNextPage`）、
+/// `:164-172`（读 `page/pages/limit/total`）、`:175-178`（`topComments`）。
+final commentsProvider = StateNotifierProvider.autoDispose
+    .family<CommentsNotifier, CommentsState, String>((ref, comicId) {
+  return CommentsNotifier(ref, comicId: comicId);
 });
+
+/// 评论列表状态
+class CommentsState {
+  /// 已加载的评论（按页拼接）
+  final List<Comment> comments;
+
+  /// 置顶评论
+  final List<Comment> topComments;
+
+  /// 当前已加载到第几页
+  final int page;
+
+  /// 总页数
+  final int pages;
+
+  /// 总评论数
+  final int total;
+
+  /// 是否正在加载
+  final bool loading;
+
+  /// 是否正在加载下一页
+  final bool loadingMore;
+
+  /// 错误信息
+  final String? error;
+
+  const CommentsState({
+    this.comments = const [],
+    this.topComments = const [],
+    this.page = 1,
+    this.pages = 1,
+    this.total = 0,
+    this.loading = true,
+    this.loadingMore = false,
+    this.error,
+  });
+
+  /// 是否还有下一页可加载
+  bool get hasMore => page < pages;
+
+  CommentsState copyWith({
+    List<Comment>? comments,
+    List<Comment>? topComments,
+    int? page,
+    int? pages,
+    int? total,
+    bool? loading,
+    bool? loadingMore,
+    String? error,
+    bool clearError = false,
+  }) {
+    return CommentsState(
+      comments: comments ?? this.comments,
+      topComments: topComments ?? this.topComments,
+      page: page ?? this.page,
+      pages: pages ?? this.pages,
+      total: total ?? this.total,
+      loading: loading ?? this.loading,
+      loadingMore: loadingMore ?? this.loadingMore,
+      error: clearError ? null : (error ?? this.error),
+    );
+  }
+}
+
+/// 评论列表 Notifier
+///
+/// 第六十三批新增：分页加载。
+/// 桌面端每次滚动到底部触发 `LoadNextPage`（`comment_widget.py:150`），
+/// 请求 `page + 1`；移动端此前固定只取第 1 页 —— 评论数超过一页时
+/// 后面的评论**完全看不到**。
+class CommentsNotifier extends StateNotifier<CommentsState> {
+  final Ref _ref;
+  final String comicId;
+
+  CommentsNotifier(this._ref, {this.comicId = ''})
+      : super(const CommentsState()) {
+    if (comicId.isNotEmpty) {
+      loadFirstPage();
+    }
+  }
+
+  /// 加载第 1 页（重新加载）
+  Future<void> loadFirstPage() async {
+    state = state.copyWith(loading: true, clearError: true);
+    try {
+      final repo = _ref.read(comicRepositoryProvider);
+      final env = await repo.getCommentsEnvelope(comicId, page: 1);
+      state = CommentsState(
+        comments: env.comments,
+        topComments: env.topComments,
+        page: env.page,
+        pages: env.pages,
+        total: env.total,
+        loading: false,
+      );
+    } catch (e) {
+      state = state.copyWith(loading: false, error: '$e');
+    }
+  }
+
+  /// 加载下一页
+  Future<void> loadMore() async {
+    if (state.loadingMore || !state.hasMore) return;
+    state = state.copyWith(loadingMore: true, clearError: true);
+    try {
+      final repo = _ref.read(comicRepositoryProvider);
+      final next = state.page + 1;
+      final env = await repo.getCommentsEnvelope(comicId, page: next);
+      state = state.copyWith(
+        comments: [...state.comments, ...env.comments],
+        page: env.page,
+        pages: env.pages,
+        total: env.total,
+        loadingMore: false,
+      );
+    } catch (e) {
+      state = state.copyWith(loadingMore: false, error: '$e');
+    }
+  }
+
+  /// 点赞某条评论 —— **就地更新**，不重新拉列表。
+  ///
+  /// 桌面端 `CommentsLikeBack`（`comment_widget.py:79-88`）遍历列表，
+  /// 找到 id 匹配的那一条，只调用 `widget.SetLike(isLike)` 更新，
+  /// **不会**重新请求整页评论。
+  ///
+  /// 移动端此前用 `ref.invalidate(commentsProvider(...))` 整表重建：
+  /// 1. 会把已经加载的第 2/3 页全部丢掉（用户滚动位置跳回顶部）；
+  /// 2. 每次点赞都多一次列表请求。
+  Future<void> toggleLike(String commentId) async {
+    try {
+      final repo = _ref.read(comicRepositoryProvider);
+      final nowLiked = await repo.likeComment(commentId);
+
+      Comment apply(Comment c) {
+        if (c.id != commentId) return c;
+        return Comment(
+          id: c.id,
+          userId: c.userId,
+          userName: c.userName,
+          userAvatar: c.userAvatar,
+          content: c.content,
+          // 点赞数随状态 ±1（服务端返回的是最新 liked 状态）
+          likeCount: nowLiked ? c.likeCount + 1 : c.likeCount - 1,
+          isLiked: nowLiked,
+          createdAt: c.createdAt,
+          parentId: c.parentId,
+          replyCount: c.replyCount,
+          isPinned: c.isPinned,
+        );
+      }
+
+      state = state.copyWith(
+        comments: state.comments.map(apply).toList(),
+        topComments: state.topComments.map(apply).toList(),
+      );
+    } catch (e) {
+      state = state.copyWith(error: '$e');
+    }
+  }
+}
 
 /// 第十五批：子评论 Provider
 final commentChildrenProvider =
@@ -77,7 +244,12 @@ class _CommentsScreenState extends ConsumerState<CommentsScreen> {
         _replyToId = null;
         _replyToName = null;
       });
-      ref.invalidate(commentsProvider(widget.comicId));
+      // 第六十三批：改用 notifier 重新加载第 1 页，而不是 `ref.invalidate`。
+      // `commentsProvider` 是 `autoDispose` 的 StateNotifierProvider，
+      // `invalidate` 会销毁并重建 notifier —— 已经加载的第 2/3 页会被丢弃，
+      // 用户滚动位置也会跳回顶部。桌面端 `SendCommentBack`
+      // (`comment_widget.py:203`) 的做法是**重新请求第 1 页**。
+      ref.read(commentsProvider(widget.comicId).notifier).loadFirstPage();
       // 第十五批：刷新子评论列表
       if (expandedId != null) {
         ref.invalidate(commentChildrenProvider(expandedId));
@@ -94,13 +266,9 @@ class _CommentsScreenState extends ConsumerState<CommentsScreen> {
   }
 
   Future<void> _likeComment(String commentId) async {
-    try {
-      final repo = ref.read(comicRepositoryProvider);
-      await repo.likeComment(commentId);
-      ref.invalidate(commentsProvider(widget.comicId));
-    } catch (e) {
-      // ignore
-    }
+    // 第六十三批：改为**就地更新**（桌面端 `CommentsLikeBack`），
+    // 不再 `ref.invalidate` 整表重建 —— 否则已加载的第 2/3 页会丢失。
+    await ref.read(commentsProvider(widget.comicId).notifier).toggleLike(commentId);
   }
 
   Future<void> _reportComment(String commentId) async {
@@ -131,68 +299,171 @@ class _CommentsScreenState extends ConsumerState<CommentsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final asyncComments = ref.watch(commentsProvider(widget.comicId));
+    // 第六十三批：`commentsProvider` 从 `FutureProvider` 改为
+    // `StateNotifierProvider`，返回的是 `CommentsState`（含分页/置顶信息），
+    // 不再是 `AsyncValue` —— 因此不能再用 `.when(...)`。
+    final state = ref.watch(commentsProvider(widget.comicId));
+    final notifier = ref.read(commentsProvider(widget.comicId).notifier);
+
+    // 桌面端 `comment_widget.py:174` 的 `floor` 计算需要知道
+    // 「当前页之前的评论总数」，用于显示楼层号。
+    final commentsBeforeCurrentPage =
+        state.total > 0 ? (state.page - 1) * _pageLimit(state) : 0;
 
     return Scaffold(
       appBar: AppBar(
         title: const Text('评论'),
+        bottom: state.pages > 1
+            ? PreferredSize(
+                preferredSize: const Size.fromHeight(22),
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Text(
+                    '分页：${state.page}/${state.pages}  共 ${state.total} 条',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Theme.of(context).colorScheme.onSurface.withAlpha(150),
+                    ),
+                  ),
+                ),
+              )
+            : null,
       ),
       body: Column(
         children: [
           Expanded(
-            child: asyncComments.when(
-              loading: () => const Center(child: CircularProgressIndicator()),
-              error: (e, s) => Center(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    const Icon(Icons.error_outline, size: 48, color: AppColors.error),
-                    const SizedBox(height: 16),
-                    Text('加载失败: $e'),
-                    FilledButton(
-                      onPressed: () => ref.invalidate(commentsProvider(widget.comicId)),
-                      child: const Text('重试'),
-                    ),
-                  ],
-                ),
-              ),
-              data: (comments) => comments.isEmpty
-                  ? const Center(child: Text('暂无评论，快来抢沙发~'))
-                  : RefreshIndicator(
-                      onRefresh: () async {
-                        ref.invalidate(commentsProvider(widget.comicId));
-                      },
-                      child: ListView.builder(
-                        controller: _scrollController,
-                        padding: const EdgeInsets.all(12),
-                        itemCount: comments.length,
-                        itemBuilder: (context, index) {
-                        final c = comments[index];
-                        return _CommentTile(
-                          comment: c,
-                          onLike: () => _likeComment(c.id),
-                          onReply: (name) => _setReplyTo(c.id, name),
-                          onReport: () => _reportComment(c.id),
-                          isExpanded: _expandedCommentId == c.id,
-                          onToggleExpanded: () {
-                            setState(() {
-                              _expandedCommentId =
-                                  _expandedCommentId == c.id ? null : c.id;
-                              // 进入子评论模式后清空旧的 reply 上下文
-                              if (_expandedCommentId != null) {
-                                _replyToId = null;
-                                _replyToName = null;
-                              }
-                            });
-                          },
-                        );
-                      },
-                      ),
-                    ),
-            ),
+            child: _buildBody(state, notifier, commentsBeforeCurrentPage),
           ),
           _buildInputBar(),
         ],
+      ),
+    );
+  }
+
+  /// 每页条数（用于楼层号计算）。
+  ///
+  /// 桌面端 `comment_widget.py:168` `limit = int(comments.get("limit", 1))`。
+  /// 移动端的 [CommentsState] 未保留 `limit` 字段（只保留了 page/pages/total），
+  /// 因此这里用「总数 / 页数」推算，取不到时退回 20（pica 服务端默认每页 20 条）。
+  int _pageLimit(CommentsState state) {
+    if (state.pages > 0 && state.total > 0) {
+      final per = state.total ~/ state.pages;
+      if (per > 0) return per;
+    }
+    return 20;
+  }
+
+  Widget _buildBody(
+    CommentsState state,
+    CommentsNotifier notifier,
+    int commentsBeforeCurrentPage,
+  ) {
+    if (state.loading && state.comments.isEmpty) {
+      return const Center(child: CircularProgressIndicator());
+    }
+
+    if (state.error != null && state.comments.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Icon(Icons.error_outline, size: 48, color: AppColors.error),
+            const SizedBox(height: 16),
+            Text('加载失败: ${state.error}'),
+            FilledButton(
+              onPressed: () => notifier.loadFirstPage(),
+              child: const Text('重试'),
+            ),
+          ],
+        ),
+      );
+    }
+
+    // 置顶评论（桌面端 `topComments`，仅第 1 页加载）
+    final pinned = state.topComments;
+
+    if (state.comments.isEmpty && pinned.isEmpty) {
+      return const Center(child: Text('暂无评论，快来抢沙发~'));
+    }
+
+    final itemCount = pinned.length + state.comments.length;
+
+    return RefreshIndicator(
+      onRefresh: () => notifier.loadFirstPage(),
+      child: ListView.builder(
+        controller: _scrollController,
+        padding: const EdgeInsets.all(12),
+        itemCount: itemCount + (state.hasMore ? 1 : 0),
+        itemBuilder: (context, index) {
+          // 尾部「加载更多」触发器
+          if (index >= itemCount) {
+            return _buildLoadMoreTrigger(state, notifier);
+          }
+
+          // 置顶评论区
+          if (index < pinned.length) {
+            final c = pinned[index];
+            return _CommentTile(
+              comment: c,
+              floorLabel: '置顶',
+              onLike: () => _likeComment(c.id),
+              onReply: (name) => _setReplyTo(c.id, name),
+              onReport: () => _reportComment(c.id),
+              isExpanded: _expandedCommentId == c.id,
+              onToggleExpanded: () => _toggleExpanded(c.id),
+            );
+          }
+
+          final c = state.comments[index - pinned.length];
+          // 楼层号：桌面端 `comment_widget.py:180`
+          //   `floor = total - ((page - 1) * limit + index)`
+          final floor = state.total -
+              (commentsBeforeCurrentPage + (index - pinned.length));
+
+          return _CommentTile(
+            comment: c,
+            floorLabel: floor > 0 ? '$floor楼' : null,
+            onLike: () => _likeComment(c.id),
+            onReply: (name) => _setReplyTo(c.id, name),
+            onReport: () => _reportComment(c.id),
+            isExpanded: _expandedCommentId == c.id,
+            onToggleExpanded: () => _toggleExpanded(c.id),
+          );
+        },
+      ),
+    );
+  }
+
+  /// 展开/收起子评论
+  void _toggleExpanded(String commentId) {
+    setState(() {
+      _expandedCommentId =
+          _expandedCommentId == commentId ? null : commentId;
+      // 进入子评论模式后清空旧的 reply 上下文
+      if (_expandedCommentId != null) {
+        _replyToId = null;
+        _replyToName = null;
+      }
+    });
+  }
+
+  /// 列表尾部「加载更多」触发器
+  ///
+  /// 桌面端 `comment_widget.py:150` `LoadNextPage` 请求 `page + 1`。
+  Widget _buildLoadMoreTrigger(CommentsState state, CommentsNotifier notifier) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 16),
+      child: Center(
+        child: state.loadingMore
+            ? const SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : TextButton(
+                onPressed: () => notifier.loadMore(),
+                child: Text('加载更多（第 ${state.page + 1}/${state.pages} 页）'),
+              ),
       ),
     );
   }
@@ -288,6 +559,10 @@ class _CommentTile extends ConsumerWidget {
   final bool isExpanded;
   final VoidCallback onToggleExpanded;
 
+  /// 楼层号标签（桌面端 `comment_widget.py:181` `floor`）
+  /// 置顶评论传 `'置顶'`（桌面端 `Str.GetStr(Str.Top)`）。
+  final String? floorLabel;
+
   const _CommentTile({
     required this.comment,
     required this.onLike,
@@ -295,6 +570,7 @@ class _CommentTile extends ConsumerWidget {
     required this.onReport,
     required this.isExpanded,
     required this.onToggleExpanded,
+    this.floorLabel,
   });
 
   void _showMoreMenu(BuildContext context) {
@@ -377,6 +653,23 @@ class _CommentTile extends ConsumerWidget {
                     comment.userName,
                     style: const TextStyle(fontWeight: FontWeight.w600),
                   ),
+                  // 第六十三批：楼层号（桌面端 `user_list_widget.py:121`
+                  // `indexLabel.setText("{}".format(str(floor)) + Str.GetStr(Str.Floor))`）
+                  if (floorLabel != null) ...[
+                    const SizedBox(width: 6),
+                    Text(
+                      floorLabel!,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: comment.isPinned
+                            ? AppColors.primary
+                            : Theme.of(context)
+                                .colorScheme
+                                .onSurface
+                                .withAlpha(120),
+                      ),
+                    ),
+                  ],
                   const Spacer(),
                   Text(
                     _formatTime(comment.createdAt),

@@ -11,6 +11,13 @@ class GameCommentsRepository {
   final _api = ApiClient.instance;
 
   /// GET /games/{id}/comments?page=N
+  ///
+  /// 第六十三批说明：本仓库**本来就用的是嵌套信封**
+  /// （`data['comments']['docs']`），与桌面端一致 —— 它是同代码库里唯一
+  /// 读对了信封的地方，也正因如此才能反证漫画评论读器的顶层 `data['docs']`
+  /// 是异常写法。桌面端 `GameCommentView` 与 `CommentView` **共用同一个
+  /// `CommentWidget` 与同一个 `GetCommnetBack`**（`comment_widget.py:155-190`），
+  /// 因此游戏评论与漫画评论的信封完全一致。
   Future<List<GameComment>> getComments(String gameId, {int page = 1}) async {
     final response = await _api.get(
       '/games/$gameId/comments',
@@ -89,17 +96,30 @@ class GameComment {
       userAvatar: _avatarUrl(user),
       userLevel: user['level']?.toString() ?? '',
       content: json['content']?.toString() ?? '',
-      likesCount: (json['totalLikes'] is int)
-          ? json['totalLikes'] as int
-          : (json['likesCount'] is int ? json['likesCount'] as int : 0),
+      // 第六十三批：桌面端 `user_list_widget.py:62` 读 `likesCount`；
+      // `fried_view.py:97` 读 `totalLikes`（好友动态用）。
+      // 两者都接受，`likesCount` 优先（与漫画评论一致）。
+      likesCount: _asInt(json['likesCount']) ??
+          _asInt(json['likeCount']) ??
+          _asInt(json['totalLikes']) ??
+          0,
       isLiked: json['isLiked'] == true || json['liked'] == true,
       createdAt: json['created_at'] is String
           ? DateTime.tryParse(json['created_at'] as String)
           : null,
-      replyCount: (json['totalComments'] is int)
-          ? json['totalComments'] as int
-          : (json['replyCount'] is int ? json['replyCount'] as int : 0),
+      // 第六十三批：桌面端 `user_list_widget.py:59` 读 `commentsCount`。
+      replyCount: _asInt(json['commentsCount']) ??
+          _asInt(json['replyCount']) ??
+          _asInt(json['totalComments']) ??
+          0,
     );
+  }
+
+  static int? _asInt(dynamic v) {
+    if (v is int) return v;
+    if (v is num) return v.toInt();
+    if (v is String) return int.tryParse(v);
+    return null;
   }
 
   static String _avatarUrl(Map<String, dynamic> user) {

@@ -6,6 +6,7 @@ import '../../../core/api/api_client.dart';
 import '../../../core/utils/media_url.dart';
 import '../../../shared/constants/api_constants.dart';
 import '../domain/comic_model.dart';
+import '../domain/comment_envelope.dart';
 import '../domain/comment_model.dart';
 
 /// 漫画操作 Repository
@@ -121,16 +122,32 @@ class ComicRepository {
 
   // ================== 评论系统 ==================
 
-  /// 获取漫画评论
-  Future<List<Comment>> getComments(String comicId, {int page = 1}) async {
+  /// 获取漫画评论（GET /comics/{id}/comments?page=N）
+  ///
+  /// 第六十三批：返回**完整的分页信封**，而不只是当前页的评论列表。
+  /// 桌面端 `comment_widget.py:164-172` 读取 `data.comments` 下的
+  /// `docs/page/pages/limit/total`，据此驱动「加载下一页」与页码显示。
+  ///
+  /// 此前本方法读的是顶层 `data['docs']`，而真实 API 只在
+  /// `data['comments']['docs']` 里给 docs —— 评论列表因此恒为空。
+  Future<CommentEnvelope> getCommentsEnvelope(String comicId,
+      {int page = 1}) async {
     final url =
         '${ApiEndpoints.comments.replaceFirst('{id}', comicId)}?page=$page';
     final response = await _api.get(url);
-    final data = response.data['data'];
-    final docs = data['docs'] as List? ?? [];
-    return docs
-        .map((c) => Comment.fromJson(c as Map<String, dynamic>))
-        .toList();
+    return CommentEnvelope.fromResponse(
+      response.data is Map
+          ? Map<String, dynamic>.from(response.data as Map)
+          : <String, dynamic>{},
+    );
+  }
+
+  /// 获取漫画评论（仅当前页列表）
+  ///
+  /// 保留旧签名以兼容既有调用方；分页场景请用 [getCommentsEnvelope]。
+  Future<List<Comment>> getComments(String comicId, {int page = 1}) async {
+    final envelope = await getCommentsEnvelope(comicId, page: page);
+    return envelope.comments;
   }
 
   /// 发送评论
@@ -147,20 +164,37 @@ class ComicRepository {
   }
 
   /// 点赞评论 (POST /comments/{id}/like)
-  Future<void> likeComment(String commentId) async {
-    await _api.post('/comments/$commentId/like');
+  ///
+  /// 第六十三批：返回服务端回传的**最新点赞状态**。
+  /// 桌面端 `CommentsLikeBack`（`comment_widget.py:69-88`）读
+  /// `data["data"]["action"] == "like"` 来决定 `SetLike(isLike)`，
+  /// 并且**只就地更新这一条**，不重新拉列表。
+  Future<bool> likeComment(String commentId) async {
+    final response = await _api.post('/comments/$commentId/like');
+    final data = response.data;
+    if (data is Map) {
+      final inner = data['data'];
+      if (inner is Map) {
+        return inner['action'] == 'like';
+      }
+    }
+    return false;
   }
 
   /// 获取子评论
+  ///
+  /// 第六十三批：子评论与漫画评论**共用桌面端同一个 `CommentWidget`** 与
+  /// 同一个 `GetCommnetBack`（`comment_widget.py:155-190`），因此信封相同 ——
+  /// 也是嵌套的 `data['comments']['docs']`，不是顶层 `data['docs']`。
   Future<List<Comment>> getCommentChildren(String commentId,
       {int page = 1}) async {
     final url = '/comments/$commentId/childrens?page=$page';
     final response = await _api.get(url);
-    final data = response.data['data'];
-    final docs = data['docs'] as List? ?? [];
-    return docs
-        .map((c) => Comment.fromJson(c as Map<String, dynamic>))
-        .toList();
+    return CommentEnvelope.fromResponse(
+      response.data is Map
+          ? Map<String, dynamic>.from(response.data as Map)
+          : <String, dynamic>{},
+    ).comments;
   }
 
   /// 发送子评论
