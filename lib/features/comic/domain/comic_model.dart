@@ -98,7 +98,29 @@ class Comic {
       description: json['description'] ?? '',
       tags: _parseTags(json['tags']),
       totalViews: json['totalViews'] ?? json['views_count'] ?? 0,
-      likeCount: json['likeCount'] ?? json['likes_count'] ?? 0,
+      // 第六十四批：此前读 `likeCount` / `likes_count` —— 这两个名字在桌面端
+      // **全库出现 0 次**，API 从不下发，移动端点赞数**恒为 0**。
+      //
+      // 正确字段是 `totalLikes`（桌面端实际展示的字段）：
+      //   src/component/list/comic_list_widget.py:113  v.get("totalLikes", "")
+      //   src/view/info/book_info_view.py:328           str(info.totalLikes)
+      //
+      // 证据链（桌面端 DB 往返保留**实时 API 字段名**）：
+      //   src/server/sql_server.py:46  DbBook.CopyFromJson(data)
+      //       for k, v in data.items(): setattr(self, k, v)
+      //   src/server/sql_server.py:43  self.totalLikes = 0   ← 默认值 0
+      //   src/server/sql_server.py:322 _UpdateBookInfo 写列 "likesCount" / "totalLikes"
+      // 真实抓取库 /home/ubuntu/extract_db/book.db（150,574 行）两列几乎全非零
+      // （likesCount 非零 150,296 行 / totalLikes 非零 149,017 行），
+      // 且 2,889 行两值不同 => 是两个不同的 API 字段，不是别名。
+      //
+      // 顺序：`totalLikes` 优先（桌面端展示值），`likesCount` 兜底，
+      // 最后才回落到从未被 API 下发的历史拼写。
+      likeCount: json['totalLikes'] ??
+          json['likesCount'] ??
+          json['likeCount'] ??
+          json['likes_count'] ??
+          0,
       episodeCount: json['epsCount'] ?? json['eps_count'] ?? 0,
       pagesCount: json['pagesCount'] ?? json['pages_count'] ?? 0,
       finished: json['finished'] ?? false,
