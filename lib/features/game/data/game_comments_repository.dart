@@ -43,19 +43,116 @@ class GameCommentsRepository {
     );
   }
 
-  /// POST /games/{id}/comments/like
-  Future<void> likeComment(String gameId, String commentId) async {
-    await _api.post('/games/$gameId/comments/$commentId/like');
+  /// POST /comments/{commentId}/like
+  ///
+  /// 第六十六批修复：此前移动端打的是
+  /// `POST /games/{gameId}/comments/{commentId}/like` ——
+  /// **这个端点在 Pica API 上根本不存在**，桌面端也从未使用过
+  /// （`src/server/req.py` 全库无 `games/.../like`）。
+  ///
+  /// 桌面端 `GameCommentsLikeReq`（`src/server/req.py:721-727`）打的是：
+  /// ```python
+  /// class GameCommentsLikeReq(ServerReq):
+  ///     def __init__(self, gameId):
+  ///         url = config.Url + "comments/{}/like".format(gameId)
+  ///         method = "POST"
+  /// ```
+  /// 注意桌面端这个形参叫 `gameId`，但传进去的其实是**评论 id**
+  /// （`CommentWidget.reqLikeComment(widget.id)` 传的是被点赞评论的 id），
+  /// 最终 URL 就是 `comments/{评论id}/like` ——
+  /// 与普通漫画评论点赞（`CommentsLikeReq`）**完全同一个端点**。
+  ///
+  /// 结论：游戏评论爱心与漫画评论爱心走同一条后端路径。
+  ///
+  /// 返回服务端回传的**最新点赞状态**
+  /// （桌面端 `CommentsLikeBack` 读 `data["data"]["action"] == "like"`）。
+  Future<bool> likeComment(String commentId) async {
+    final response = await _api.post('/comments/$commentId/like');
+    final data = response.data;
+    if (data is Map) {
+      final inner = data['data'];
+      if (inner is Map) {
+        return inner['action'] == 'like';
+      }
+    }
+    return false;
   }
 }
 
 final gameCommentsRepositoryProvider =
     Provider<GameCommentsRepository>((ref) => GameCommentsRepository());
 
+/// 游戏评论 Provider —— 第六十六批由 `FutureProvider` 升级为
+/// `AsyncNotifierProvider`，以支持**就地更新**（in-place optimistic update）。
+///
+/// 桌面端 `CommentsLikeBack`（`comment_widget.py:69-88`）只遍历列表找到
+/// id 匹配的那一条，调用 `widget.SetLike(isLike)` 更新，
+/// **不会**重新请求整页评论；
+/// `SetLike`（`comment_item_widget.py:63-71`）翻转图标并把爱心数 ±1。
+///
+/// 移动端此前用 `ref.invalidate(gameCommentsProvider(gameId))` 整表重建：
+/// 1. 点赞一次就多一次列表请求；
+/// 2. 页面上已加载的评论会整体刷新、滚动位置跳回顶部；
+/// 3. 最关键的是 —— **端点还是错的**，所以这次请求根本不会成功。
 final gameCommentsProvider =
-    FutureProvider.family<List<GameComment>, String>((ref, gameId) async {
-  return ref.read(gameCommentsRepositoryProvider).getComments(gameId);
-});
+    AsyncNotifierProvider.family<GameCommentsNotifier, List<GameComment>, String>(
+        GameCommentsNotifier.new);
+
+/// 游戏评论控制器 —— 加载列表 + 就地更新爱心状态。
+class GameCommentsNotifier extends FamilyAsyncNotifier<List<GameComment>, String> {
+  @override
+  Future<List<GameComment>> build(String gameId) async {
+    final repo = ref.read(gameCommentsRepositoryProvider);
+    return repo.getComments(gameId);
+  }
+
+  /// 点赞某条游戏评论 —— 对齐桌面端 `CommentsLikeBack` + `SetLike`。
+  ///
+  /// 返回**切换后**的评论对象，UI 用它显示切换后的真实状态与计数。
+  /// 失败时回滚并把异常抛给调用方。
+  Future<GameComment> toggleLike(String commentId) async {
+    final cur = state.valueOrNull;
+    if (cur == null) throw StateError('评论列表尚未加载完成');
+
+    final target = cur.where((c) => c.id == commentId).firstOrNull;
+    if (target == null) throw StateError('评论不存在: $commentId');
+
+    final wasLiked = target.isLiked;
+    final next = !wasLiked;
+    // 桌面端 `SetLike`：爱心数随状态 ±1
+    final nextCount = next ? target.likesCount + 1 : target.likesCount - 1;
+
+    // 乐观更新：先翻转
+    GameComment apply(GameComment c) {
+      if (c.id != commentId) return c;
+      return c.copyWith(isLiked: next, likesCount: nextCount);
+    }
+
+    state = AsyncData(cur.map(apply).toList());
+
+    try {
+      final repo = ref.read(gameCommentsRepositoryProvider);
+      final serverLiked = await repo.likeComment(commentId);
+      // 以服务端返回的 action 为准，修正本地乐观值。
+      final serverCount = serverLiked == wasLiked
+          ? target.likesCount
+          : (serverLiked ? target.likesCount + 1 : target.likesCount - 1);
+      GameComment applyServer(GameComment c) {
+        if (c.id != commentId) return c;
+        return c.copyWith(isLiked: serverLiked, likesCount: serverCount);
+      }
+      final now = state.valueOrNull ?? cur;
+      state = AsyncData(now.map(applyServer).toList());
+    } catch (e) {
+      // 回滚，保持与服务端一致
+      state = AsyncData(cur);
+      rethrow;
+    }
+
+    final updated = state.valueOrNull ?? cur;
+    return updated.where((c) => c.id == commentId).firstOrNull ?? target;
+  }
+}
 
 /// 游戏评论模型
 class GameComment {
@@ -131,6 +228,32 @@ class GameComment {
     }
     return '';
   }
+
+  /// 第六十六批新增：就地更新爱心状态与计数所需的不可变拷贝。
+  GameComment copyWith({
+    String? id,
+    String? userId,
+    String? userName,
+    String? userAvatar,
+    String? userLevel,
+    String? content,
+    int? likesCount,
+    bool? isLiked,
+    DateTime? createdAt,
+    int? replyCount,
+  }) =>
+      GameComment(
+        id: id ?? this.id,
+        userId: userId ?? this.userId,
+        userName: userName ?? this.userName,
+        userAvatar: userAvatar ?? this.userAvatar,
+        userLevel: userLevel ?? this.userLevel,
+        content: content ?? this.content,
+        likesCount: likesCount ?? this.likesCount,
+        isLiked: isLiked ?? this.isLiked,
+        createdAt: createdAt ?? this.createdAt,
+        replyCount: replyCount ?? this.replyCount,
+      );
 }
 
 /// 游戏评论区 Widget
@@ -211,13 +334,19 @@ class _GameCommentsSectionState extends ConsumerState<GameCommentsSection> {
                   .map((c) => _CommentTile(
                         comment: c,
                         onLike: () async {
+                          // 第六十六批：改用 notifier 的**就地更新**
+                          // （对齐桌面端 `CommentsLikeBack` + `SetLike`），
+                          // 不再 `ref.invalidate` 整表重建。
+                          final messenger = ScaffoldMessenger.of(context);
                           try {
                             await ref
-                                .read(gameCommentsRepositoryProvider)
-                                .likeComment(widget.gameId, c.id);
-                            ref.invalidate(
-                                gameCommentsProvider(widget.gameId));
-                          } catch (_) {}
+                                .read(gameCommentsProvider(widget.gameId).notifier)
+                                .toggleLike(c.id);
+                          } catch (e) {
+                            messenger.showSnackBar(
+                              SnackBar(content: Text('点赞失败: $e')),
+                            );
+                          }
                         },
                       ))
                   .toList(),
