@@ -3,8 +3,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:share_plus/share_plus.dart';
 
-import '../../../core/api/api_client.dart';
-import '../../../shared/constants/api_constants.dart';
 import '../../../shared/constants/app_colors.dart';
 import '../../reader/data/history_repository.dart';
 import '../../reader/presentation/reader_screen.dart';
@@ -15,29 +13,179 @@ import 'search_screen.dart';
 import '../../download/data/download_repository.dart';
 import '../../download/presentation/download_screen.dart';
 
+/// 点赞后爱心数的增量 —— **桌面端规则的纯函数实现**。
+///
+/// 桌面端 `src/view/info/book_info_view.py:524-531`：
+/// ```python
+/// def AddBookLike(self):
+///     self.AddHttpTask(req.BookLikeReq(self.bookId))
+///     self.isLike = not self.isLike
+///     if self.isLike:
+///         self.starButton.setText(str(int(self.starButton.text()) + 1))
+///     else:
+///         self.starButton.setText(str(int(self.starButton.text()) - 1))
+///     self.UpdateLikeIcon()
+/// ```
+/// 即：**点赞 +1，取消点赞 -1**，且计数下限为 0（桌面端 `int(text) - 1`
+/// 在 0 时会变成 -1，移动端在此做了一次夹取，避免出现负数）。
+///
+/// 抽成纯函数是为了让它能被**真正的 Dart 单元测试**断言
+/// （而不是靠正则去匹配源码文本）。
+int likeCountDelta({required bool willBeLiked, required int currentCount}) {
+  final next = willBeLiked ? currentCount + 1 : currentCount - 1;
+  return next < 0 ? 0 : next;
+}
+
 /// 漫画详情 Provider
+///
+/// 第六十五批：由 `FutureProvider` 升级为 `AsyncNotifierProvider`，
+/// 以支持**就地更新**（in-place optimistic update）。
+///
+/// 桌面端 `src/view/info/book_info_view.py` 的三个开关都是**乐观更新**，
+/// 不重新拉取详情：
+/// ```python
+/// def AddBookLike(self):            # :524-531
+///     self.AddHttpTask(req.BookLikeReq(self.bookId))
+///     self.isLike = not self.isLike
+///     if self.isLike:
+///         self.starButton.setText(str(int(self.starButton.text()) + 1))
+///     else:
+///         self.starButton.setText(str(int(self.starButton.text()) - 1))
+///     self.UpdateLikeIcon()
+///
+/// def AddFavorite(self):            # :533-541
+///     self.AddHttpTask(req.FavoritesAdd(self.bookId))
+///     self.isFavorite = not self.isFavorite
+///     self.UpdateFavoriteIcon()
+/// ```
+/// 关键点：**图标和计数在本地立刻翻转**，不等服务端返回，也不重新请求详情。
+///
+/// 移动端此前只有 `FutureProvider` + 不可变的 `Comic` —— 点完收藏/追漫/点赞后
+/// 图标和数字**纹丝不动**，用户必须退出页面再进来才能看到变化。
+/// （与 batch 63 评论点赞「就地更新」属于同一类缺陷。）
 final comicDetailProvider =
-    FutureProvider.family<ComicDetail, String>((ref, comicId) async {
-  final api = ApiClient.instance;
-  final repo = ref.read(comicRepositoryProvider);
+    AsyncNotifierProvider.family<ComicDetailNotifier, ComicDetail, String>(
+        ComicDetailNotifier.new);
 
-  // 并行请求详情和章节列表
-  //
-  // 第六十二批：章节列表改为**自动翻完所有分页**（桌面端
-  // `src/view/info/book_eps_view.py:66` LoadEpsData 递归加载每一页）。
-  // 此前固定只取第 1 页，长篇漫画的其余章节完全不可见。
-  // 注意：两个 Future 的返回类型不同（Response vs List<Episode>），
-  // `Future.wait([...])` 会推断成 `List<Object>`，取 `results[0].data` 就编译不过。
-  // 因此这里用 `Future.wait` 的 record 形式，保留每个 Future 的静态类型。
-  final (detailResponse, episodes) = await (
-    api.get(ApiEndpoints.comicDetail(comicId)),
-    repo.getAllEpisodes(comicId),
-  ).wait;
+/// 漫画详情控制器 —— 负责详情加载 + 三个开关的就地更新。
+class ComicDetailNotifier extends FamilyAsyncNotifier<ComicDetail, String> {
+  @override
+  Future<ComicDetail> build(String comicId) async {
+    // 第六十五批：详情也走 Repository，测试才能替换数据源。
+    final repo = ref.read(comicRepositoryProvider);
+    return repo.getComicDetail(comicId);
+  }
 
-  final comic = Comic.fromJson(detailResponse.data['data']);
+  /// 当前详情（未加载完成时为 null）
+  ComicDetail? get current => state.valueOrNull;
 
-  return ComicDetail(comic: comic, episodes: episodes);
-});
+  /// 就地替换漫画对象（章节列表不变）
+  void _replaceComic(Comic comic) {
+    final cur = current;
+    if (cur == null) return;
+    state = AsyncData(ComicDetail(comic: comic, episodes: cur.episodes));
+  }
+
+  /// 收藏开关 —— 对齐桌面端 `AddFavorite()`（`book_info_view.py:533-541`）。
+  ///
+  /// 桌面端先发请求、**立刻**翻转 `isFavorite` 并刷新图标，不重新拉详情。
+  /// 移动端同样先翻转（乐观更新），请求失败时**回滚**并把异常抛给调用方，
+  /// 由 UI 显示「操作失败」。
+  ///
+  /// 返回**切换后**的漫画对象 —— UI 用它显示切换后的真实状态
+  /// （桌面端 `AddFavoriteSuc` 只在 `isFavorite` 变为 True 时弹出）。
+  Future<Comic> toggleFavourite() async {
+    final cur = current;
+    if (cur == null) throw StateError('详情尚未加载完成');
+
+    final wasFavourite = cur.comic.isFavourite;
+    final next = !wasFavourite;
+
+    // 乐观更新：先翻转，后发请求
+    _replaceComic(cur.comic.copyWith(isFavorite: next));
+
+    try {
+      final repo = ref.read(comicRepositoryProvider);
+      if (next) {
+        await repo.favourite(cur.comic.id);
+      } else {
+        await repo.unfavourite(cur.comic.id);
+      }
+    } catch (e) {
+      // 回滚，保持与服务端一致
+      _replaceComic(cur.comic.copyWith(isFavorite: wasFavourite));
+      rethrow;
+    }
+    return current!.comic;
+  }
+
+  /// 追漫开关 —— 桌面端无对应实现（`src/` 全库无 follow 端点），
+  /// 但语义与 `AddFavorite()` 一致：本地立刻翻转图标。
+  Future<Comic> toggleFollow() async {
+    final cur = current;
+    if (cur == null) throw StateError('详情尚未加载完成');
+
+    final wasFollowed = cur.comic.isFollowed;
+    final next = !wasFollowed;
+
+    _replaceComic(cur.comic.copyWith(isFollowed: next));
+
+    try {
+      final repo = ref.read(comicRepositoryProvider);
+      if (next) {
+        await repo.follow(cur.comic.id);
+      } else {
+        await repo.unfollow(cur.comic.id);
+      }
+    } catch (e) {
+      _replaceComic(cur.comic.copyWith(isFollowed: wasFollowed));
+      rethrow;
+    }
+    return current!.comic;
+  }
+
+  /// 点赞开关 —— 对齐桌面端 `AddBookLike()`（`book_info_view.py:524-531`）。
+  ///
+  /// 桌面端在翻转 `isLike` 的同时把显示的爱心数 **±1**：
+  /// ```python
+  /// if self.isLike:
+  ///     self.starButton.setText(str(int(self.starButton.text()) + 1))
+  /// else:
+  ///     self.starButton.setText(str(int(self.starButton.text()) - 1))
+  /// ```
+  /// 移动端此前既不翻转图标，也不改数字 —— 爱心数**永远是详情接口的旧值**。
+  Future<Comic> toggleLike() async {
+    final cur = current;
+    if (cur == null) throw StateError('详情尚未加载完成');
+
+    final wasLiked = cur.comic.isLiked;
+    final next = !wasLiked;
+    // 桌面端的 ±1 规则：点赞 +1，取消点赞 -1
+    final nextCount =
+        likeCountDelta(willBeLiked: next, currentCount: cur.comic.likeCount);
+
+    _replaceComic(
+      cur.comic.copyWith(
+        isLiked: next,
+        likeCount: nextCount,
+      ),
+    );
+
+    try {
+      final repo = ref.read(comicRepositoryProvider);
+      await repo.like(cur.comic.id);
+    } catch (e) {
+      _replaceComic(
+        cur.comic.copyWith(
+          isLiked: wasLiked,
+          likeCount: cur.comic.likeCount,
+        ),
+      );
+      rethrow;
+    }
+    return current!.comic;
+  }
+}
 
 /// 漫画相关推荐 Provider (GET /comics/{id}/recommendation)
 final comicRecommendationProvider =
@@ -71,7 +219,7 @@ class ComicDetailScreen extends ConsumerWidget {
               child: _buildInfo(context, detail.comic),
             ),
             SliverToBoxAdapter(
-              child: _buildActionButtons(context, detail),
+              child: _buildActionButtons(context, ref, detail),
             ),
             SliverList(
               delegate: SliverChildBuilderDelegate(
@@ -412,8 +560,10 @@ class ComicDetailScreen extends ConsumerWidget {
     return '开始阅读 ($count章)';
   }
 
-  Widget _buildActionButtons(BuildContext context, ComicDetail detail) {
-    final repo = ProviderScope.containerOf(context).read(comicRepositoryProvider);
+  Widget _buildActionButtons(
+      BuildContext context, WidgetRef ref, ComicDetail detail) {
+    // 第六十五批：三个开关都走 notifier 的就地更新，不再直接操作 Repository。
+    final notifier = ref.read(comicDetailProvider(comicId).notifier);
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -450,14 +600,15 @@ class ComicDetailScreen extends ConsumerWidget {
             onPressed: () async {
               final messenger = ScaffoldMessenger.of(context);
               try {
-                if (detail.comic.isFavourite) {
-                  await repo.unfavourite(detail.comic.id);
-                } else {
-                  await repo.favourite(detail.comic.id);
-                }
+                // 第六十五批：改用 notifier 的就地更新 ——
+                // 图标立刻翻转，返回值是**切换后**的漫画对象，
+                // 因此提示文案说的是切换后的真实状态。
+                // （此前读的是 await 之前的 `detail.comic.isFavourite`，
+                //   文案永远与实际动作相反。）
+                final comic = await notifier.toggleFavourite();
                 messenger.showSnackBar(
                   SnackBar(
-                    content: Text(detail.comic.isFavourite ? '已取消收藏' : '已收藏'),
+                    content: Text(comic.isFavourite ? '已收藏' : '已取消收藏'),
                     duration: const Duration(seconds: 1),
                   ),
                 );
@@ -477,14 +628,10 @@ class ComicDetailScreen extends ConsumerWidget {
             onPressed: () async {
               final messenger = ScaffoldMessenger.of(context);
               try {
-                if (detail.comic.isFollowed) {
-                  await repo.unfollow(detail.comic.id);
-                } else {
-                  await repo.follow(detail.comic.id);
-                }
+                final comic = await notifier.toggleFollow();
                 messenger.showSnackBar(
                   SnackBar(
-                    content: Text(detail.comic.isFollowed ? '已取消追漫' : '已追漫'),
+                    content: Text(comic.isFollowed ? '已追漫' : '已取消追漫'),
                     duration: const Duration(seconds: 1),
                   ),
                 );
@@ -504,11 +651,13 @@ class ComicDetailScreen extends ConsumerWidget {
             onPressed: () async {
               final messenger = ScaffoldMessenger.of(context);
               try {
-                await repo.like(detail.comic.id);
+                // 第六十五批：桌面端 `AddBookLike()` 在翻转 isLike 的同时
+                // 把爱心数 ±1；移动端此前只发请求，图标和数字都不变。
+                final comic = await notifier.toggleLike();
                 messenger.showSnackBar(
-                  const SnackBar(
-                    content: Text('已点赞'),
-                    duration: Duration(seconds: 1),
+                  SnackBar(
+                    content: Text(comic.isLiked ? '已点赞' : '已取消点赞'),
+                    duration: const Duration(seconds: 1),
                   ),
                 );
               } catch (e) {
@@ -517,7 +666,10 @@ class ComicDetailScreen extends ConsumerWidget {
                 );
               }
             },
-            icon: const Icon(Icons.thumb_up_outlined),
+            icon: Icon(
+              detail.comic.isLiked ? Icons.thumb_up : Icons.thumb_up_outlined,
+              color: detail.comic.isLiked ? Colors.red : null,
+            ),
             tooltip: '点赞',
           ),
           IconButton(

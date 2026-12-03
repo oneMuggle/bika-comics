@@ -261,6 +261,31 @@ class ComicRepository {
     );
   }
 
+  /// 获取漫画详情（正文 + 全部章节）。
+  ///
+  /// 第六十五批新增：原先 `comicDetailProvider` 直接调 `ApiClient.instance`，
+  /// 绕过了 Repository，导致详情页的三个开关**无法在测试中替换数据源**
+  /// （也就没法回归测试「就地更新」这条契约）。
+  /// 现在详情也走 Repository，测试用
+  /// `comicRepositoryProvider.overrideWithValue(...)` 即可注入假数据。
+  ///
+  /// 并行请求详情和章节列表：
+  /// - 详情：`GET /comics/{id}`
+  /// - 章节：`GET /comics/{id}/eps?page=N`（自动翻完所有分页）
+  ///
+  /// 注意：两个 Future 的返回类型不同（Response vs List<Episode>），
+  /// `Future.wait([...])` 会推断成 `List<Object>`，取 `results[0].data` 就编译不过。
+  /// 因此这里用 `Future.wait` 的 record 形式，保留每个 Future 的静态类型。
+  Future<ComicDetail> getComicDetail(String comicId) async {
+    final (detailResponse, episodes) = await (
+      _api.get(ApiEndpoints.comicDetail(comicId)),
+      getAllEpisodes(comicId),
+    ).wait;
+
+    final comic = Comic.fromJson(detailResponse.data['data']);
+    return ComicDetail(comic: comic, episodes: episodes);
+  }
+
   /// 获取**全部**章节（自动翻完所有分页），并按桌面端的章节顺序排列。
   ///
   /// 对齐桌面端 `src/view/info/book_eps_view.py:66` `LoadEpsData(page)`：
