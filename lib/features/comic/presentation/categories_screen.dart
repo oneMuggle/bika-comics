@@ -7,6 +7,7 @@ import '../../../shared/constants/api_constants.dart';
 import '../../../shared/constants/app_colors.dart';
 import '../../../shared/widgets/comic_card.dart';
 import '../data/forbid_words_filter_helper.dart';
+import '../domain/comic_list_envelope.dart';
 import '../domain/comic_model.dart';
 import 'comic_detail_screen.dart';
 
@@ -54,10 +55,16 @@ final categoryComicsProvider =
   // 使用 ApiEndpoints.categoryComics 纯函数构造 URL（可独立单测）
   final url = ApiEndpoints.categoryComics(category: category.title);
   final response = await api.get(url);
-  final data = response.data['data'];
-  final comics =
-      (data['comics'] as List).map((json) => Comic.fromJson(json)).toList();
-  return comics;
+  // 第六十七批：`comics?page=&c=&s=` 返回的是**信封 B**
+  // （`data.comics` 是带 `docs` 的分页对象），桌面端证据
+  // `src/view/search/search_view.py:283-290`：
+  // ```python
+  // info = data.get("data").get("comics")
+  // for v in info.get("docs", []):
+  // ```
+  // 此前用 `(data['comics'] as List)` —— 对信封 B 会抛类型转换异常，
+  // 表现为「分类下永远 0 本漫画」。
+  return ComicListEnvelope.parseComics(response.data);
 });
 
 /// 分类浏览页

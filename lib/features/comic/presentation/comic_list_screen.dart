@@ -5,19 +5,27 @@ import '../../../core/api/api_client.dart';
 import '../../../shared/constants/api_constants.dart';
 import '../../../shared/widgets/comic_card.dart';
 import '../data/forbid_words_filter_helper.dart';
+import '../domain/comic_list_envelope.dart';
 import '../domain/comic_model.dart';
 import 'comic_detail_screen.dart';
 import '../../history/presentation/history_screen.dart';
 
 /// 漫画列表 Provider
+///
+/// 第六十七批：`GET /comics?page=` 返回的是**信封 B**
+/// （`data.comics` 是带 `docs` 的分页对象）。
+/// 桌面端 `src/view/search/search_view.py:283-290`：
+/// ```python
+/// info = data.get("data").get("comics")
+/// page = int(info.get("page")); pages = int(info.get("pages"))
+/// for v in info.get("docs", []):
+/// ```
+/// 此前移动端用 `(data['comics'] as List)` 解包 —— 对信封 B 会抛类型转换异常。
 final comicListProvider =
     FutureProvider.family<List<Comic>, int>((ref, page) async {
   final api = ApiClient.instance;
   final response = await api.get(ApiEndpoints.comicsList(page: page));
-  final data = response.data['data'];
-  final comics =
-      (data['comics'] as List).map((json) => Comic.fromJson(json)).toList();
-  return comics;
+  return ComicListEnvelope.parseComics(response.data);
 });
 
 /// 漫画列表页
@@ -64,9 +72,11 @@ class _ComicListScreenState extends ConsumerState<ComicListScreen> {
       final api = ApiClient.instance;
       final response =
           await api.get(ApiEndpoints.comicsList(page: _currentPage));
-      final data = response.data['data'];
-      final comics =
-          (data['comics'] as List).map((json) => Comic.fromJson(json)).toList();
+      // 第六十七批：与 [comicListProvider] 同一个**信封 B**（分页对象）。
+      // 此前这里用 `(data['comics'] as List)` —— 对信封 B 会抛类型转换异常，
+      // 被 `catch (_) { _hasMore = false; }` 吞掉，表现为「列表永远空白」。
+      final envelope = ComicListEnvelope.parse(response.data);
+      final comics = envelope.comics;
       if (comics.isEmpty) {
         _hasMore = false;
       } else {
@@ -74,6 +84,11 @@ class _ComicListScreenState extends ConsumerState<ComicListScreen> {
           _comics.addAll(comics);
           _currentPage++;
         });
+        // 桌面端 `search_view.py:284-285` 用 `pages` 驱动页码上限；
+        // 信封 B 带 `pages`，据此判定是否还有下一页，避免多余请求。
+        if (envelope.pages > 0 && _currentPage > envelope.pages) {
+          _hasMore = false;
+        }
       }
     } catch (_) {
       _hasMore = false;

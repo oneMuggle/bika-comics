@@ -85,8 +85,17 @@ for flag, paths in sorted(flag_reads.items()):
     for path in set(paths):
         txt = open(path, encoding="utf-8").read()
         # a write = copyWith(<flag>: ...) or a local assignment
+        #
+        # 第六十七批修复：原式
+        #     re.search(r"=\s*true\b[^;]*%s|%s\s*=\s*" % flag, txt)
+        # 里有**两个** `%s` 占位符却只传了一个参数 ——
+        # Python 的 `%` 格式化会抛
+        #     TypeError: not enough arguments for format string
+        # 导致本脚本在跑完 CANDIDATE 列表后**崩溃退出**，
+        # 下方的 WRITE-COVERAGE CHECK 从来没有真正执行过。
+        # 现改为一个命名占位符组 + 两个实参。
         if re.search(r"copyWith\([^)]*\b%s\b" % flag, txt, re.S) or \
-           re.search(r"=\s*true\b[^;]*%s|%s\s*=\s*" % flag, txt):
+           re.search(r"=\s*true\b[^;]*\b%s\b|\b%s\s*=\s*" % (flag, flag), txt):
             writes += 1
     print("  %-14s read in %d file(s), written in %d file(s)" % (flag, len(set(paths)), writes))
 

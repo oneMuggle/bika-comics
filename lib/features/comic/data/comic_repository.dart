@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/api/api_client.dart';
 import '../../../core/utils/media_url.dart';
 import '../../../shared/constants/api_constants.dart';
+import '../domain/comic_list_envelope.dart';
 import '../domain/comic_model.dart';
 import '../domain/comment_envelope.dart';
 import '../domain/comment_model.dart';
@@ -49,33 +50,62 @@ class ComicRepository {
   /// 对应桌面端 favorite_view.py `self.sortList = ["dd", "da"]`：
   /// ui_favorite.ui 下拉框 index 0 = "新到旧" = `dd`，index 1 = "旧到新" = `da`。
   /// `dd` 与桌面下拉框第一项一致，作为默认排序。
+  ///
+  /// 第六十七批：`GET /users/favourite` 返回的是**信封 B**
+  /// （`data.comics` 是带 `docs` 的分页对象）。
+  /// 桌面端 `src/view/user/favorite_view.py:190-199`：
+  /// ```python
+  /// info = data.get("data", {}).get("comics", {})
+  /// total = info["total"]; page = info["page"]; pages = info["pages"]
+  /// for bookInfo in info.get("docs", []):
+  /// ```
+  /// 此前移动端用 `(data['comics'] as List)` 解包 —— 对信封 B 会抛类型转换
+  /// 异常（或得到空列表）。
   Future<List<Comic>> getMyFavourites(
       {int page = 1, String sort = 'dd'}) async {
     final response = await _api.get(
       ApiEndpoints.myFavorites,
       queryParameters: {'s': sort, 'page': page},
     );
-    final data = response.data['data'];
-    final comics =
-        (data['comics'] as List).map((json) => Comic.fromJson(json)).toList();
-    return comics;
+    return _parseComicList(response);
   }
 
   /// 获取我的追漫列表
+  ///
+  /// 第六十七批：与 [getMyFavourites] 同属**信封 B**（分页对象），
+  /// 统一走 [ComicListEnvelope] 解析。
   Future<List<Comic>> getMyFollows({int page = 1}) async {
     final response = await _api.get(
       ApiEndpoints.myFollows,
       queryParameters: {'s': 'dd', 'page': page},
     );
-    final data = response.data['data'];
-    final comics =
-        (data['comics'] as List).map((json) => Comic.fromJson(json)).toList();
-    return comics;
+    return _parseComicList(response);
+  }
+
+  /// 第六十七批：统一的漫画列表解析。
+  ///
+  /// 漫画列表端点存在**两种信封**（见 [ComicListEnvelope]）：
+  ///   * 信封 A —— `data.comics` 是数组
+  ///     （/comics/random、/comics/leaderboard、/comics/{id}/recommendation）
+  ///   * 信封 B —— `data.comics` 是带 `docs` 的分页对象
+  ///     （/comics?page=、/users/favourite、/comics/advanced-search）
+  ///
+  /// 判定依据是运行时类型，因此对两种信封都正确。
+  static List<Comic> _parseComicList(Response<dynamic> response) {
+    return ComicListEnvelope.parseComics(response.data);
   }
 
   // ================== 搜索 ==================
 
   /// 基础搜索 (GET /comics/search)
+  ///
+  /// 第六十七批：与漫画列表同属**信封 B**（`data.comics` 是带 `docs` 的
+  /// 分页对象）。桌面端 `src/view/search/search_view.py:283-290` 对
+  /// `/comics?page=&c=&s=` 与 `/comics/advanced-search` 使用同一个解包。
+  ///
+  /// 此前移动端写成 `(data is Map ? data['comics'] : null) as List?` ——
+  /// 对信封 B 而言 `data['comics']` 是 Map，强转 List 会抛
+  /// `TypeError: type 'Map<String, dynamic>' is not a subtype of type 'List?'`。
   Future<List<Comic>> search({
     required String q,
     String? categories,
@@ -89,15 +119,13 @@ class ComicRepository {
         'page': page,
       },
     );
-    final data = response.data['data'];
-    final docs = (data is Map ? data['comics'] : null) as List? ?? [];
-    return docs
-        .map((json) => Comic.fromJson(json as Map<String, dynamic>))
-        .toList();
+    return _parseComicList(response);
   }
 
   /// 高级搜索 (POST /comics/advanced-search)
   /// 支持关键词 + 多分类组合筛选
+  ///
+  /// 第六十七批：与 [search] 同属**信封 B**。
   Future<List<Comic>> advancedSearch({
     required String keyword,
     List<String> categories = const [],
@@ -113,11 +141,7 @@ class ComicRepository {
         'sort': sort,
       },
     );
-    final data = response.data['data'];
-    final docs = (data is Map ? data['comics'] : null) as List? ?? [];
-    return docs
-        .map((json) => Comic.fromJson(json as Map<String, dynamic>))
-        .toList();
+    return _parseComicList(response);
   }
 
   // ================== 评论系统 ==================
@@ -223,14 +247,15 @@ class ComicRepository {
   // ================== 漫画推荐 ==================
 
   /// 获取相关漫画推荐 (GET /comics/{id}/recommendation)
+  ///
+  /// 第六十七批：桌面端 `src/view/search/search_view.py:215` 读
+  /// `for v in commentsData.get("data").get("comics"):` —— **信封 A**
+  /// （`data.comics` 是数组）。统一走 [ComicListEnvelope]，
+  /// 运行时类型判定，两种信封都能吃。
   Future<List<Comic>> getComicRecommendation(String comicId) async {
     final url = ApiEndpoints.comicRecommendation.replaceFirst('{id}', comicId);
     final response = await _api.get(url);
-    final data = response.data['data'];
-    final list = data['comics'] as List? ?? [];
-    return list
-        .map((json) => Comic.fromJson(json as Map<String, dynamic>))
-        .toList();
+    return ComicListEnvelope.parseComics(response.data);
   }
 
   // ================== 章节列表（分页） ==================

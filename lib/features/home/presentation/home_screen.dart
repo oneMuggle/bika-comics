@@ -6,6 +6,7 @@ import '../../../shared/constants/api_constants.dart';
 import '../../../shared/constants/app_colors.dart';
 import '../../../shared/widgets/comic_card.dart';
 import '../../comic/data/forbid_words_filter_helper.dart';
+import '../../comic/domain/comic_list_envelope.dart';
 import '../../comic/domain/comic_model.dart';
 import '../../comic/presentation/comic_detail_screen.dart';
 
@@ -28,9 +29,11 @@ final homeCollectionsProvider =
   final rawCollections = data['collections'] as List? ?? [];
   for (final cat in rawCollections) {
     final title = cat['title'] as String? ?? '';
-    final comicsList = (cat['comics'] as List? ?? [])
-        .map((c) => Comic.fromJson(c as Map<String, dynamic>))
-        .toList();
+    // 第六十七批：`collections[i].comics` 是**信封 A**（数组）——
+    // 桌面端 `src/view/index/index_view.py:60`：`for v in categroys.get('comics'):`
+    // 统一走 [ComicListEnvelope]，运行时类型判定，两种信封都能吃。
+    final comicsList =
+        ComicListEnvelope.parseComics({'data': cat});
     collections.add(ComicCollection(title: title, comics: comicsList));
   }
   return collections;
@@ -40,10 +43,10 @@ final homeCollectionsProvider =
 final homeRandomProvider = FutureProvider<List<Comic>>((ref) async {
   final api = ApiClient.instance;
   final response = await api.get(ApiEndpoints.comicsRandom);
-  final data = response.data['data'];
-  final comics = (data['comics'] as List? ?? [])
-      .map((c) => Comic.fromJson(c as Map<String, dynamic>))
-      .toList();
+  // 第六十七批：`/comics/random` 是**信封 A**（`data.comics` 是数组）——
+  // 桌面端 `src/view/index/index_view.py:75`：
+  // `for v in data.get("data").get('comics'):`
+  final comics = ComicListEnvelope.parseComics(response.data);
   return comics;
 });
 

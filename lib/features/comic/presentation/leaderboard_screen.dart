@@ -6,6 +6,7 @@ import '../../../shared/constants/api_constants.dart';
 import '../../../shared/constants/app_colors.dart';
 import '../../../shared/widgets/comic_card.dart';
 import '../data/forbid_words_filter_helper.dart';
+import '../domain/comic_list_envelope.dart';
 import '../domain/comic_model.dart';
 import 'comic_detail_screen.dart';
 import 'knight_rank_screen.dart';
@@ -31,10 +32,11 @@ final leaderboardProvider = FutureProvider<List<Comic>>((ref) async {
     ApiEndpoints.comicsRank,
     queryParameters: {'tt': rankType.value, 'ct': 'VC'},
   );
-  final data = response.data['data'];
-  final comics = (data['comics'] as List)
-      .map((json) => Comic.fromJson(json as Map<String, dynamic>))
-      .toList();
+  // 第六十七批：`/comics/leaderboard` 是**信封 A**
+  // （`data.comics` 是数组）—— 桌面端 `src/view/category/rank_view.py:65`：
+  // `for v in data.get("data").get("comics"):`
+  // 统一走 [ComicListEnvelope]，运行时类型判定，两种信封都能吃。
+  final comics = ComicListEnvelope.parseComics(response.data);
   return comics;
 });
 

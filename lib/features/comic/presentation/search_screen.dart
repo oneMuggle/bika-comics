@@ -8,6 +8,7 @@ import '../../../shared/constants/app_colors.dart';
 import '../../../shared/constants/app_strings.dart';
 import '../data/comic_repository.dart';
 import '../data/forbid_words_filter_helper.dart';
+import '../domain/comic_list_envelope.dart';
 import '../domain/comic_model.dart';
 import 'categories_screen.dart';
 import 'comic_detail_screen.dart';
@@ -23,11 +24,16 @@ final searchResultProvider = FutureProvider<List<Comic>>((ref) async {
 
   final api = ApiClient.instance;
   final response = await api.get(ApiEndpoints.search(q: query, categories: category));
-  final data = response.data['data'];
-  final comics = (data['comics'] as List)
-      .map((json) => Comic.fromJson(json))
-      .toList();
-  return comics;
+  // 第六十七批：搜索结果是**信封 B**（`data.comics` 是带 `docs` 的分页对象）。
+  // 桌面端 `src/view/search/search_view.py:283-290` 对
+  // `/comics?page=&c=&s=` 与 `/comics/advanced-search` 使用同一个解包：
+  // ```python
+  // info = data.get("data").get("comics")
+  // for v in info.get("docs", []):
+  // ```
+  // 此前用 `(data['comics'] as List)` —— 对信封 B 会抛类型转换异常，
+  // 表现为「搜索永远 0 条结果」。
+  return ComicListEnvelope.parseComics(response.data);
 });
 
 /// 搜索热词 Provider (GET /keywords)
