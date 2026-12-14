@@ -107,7 +107,18 @@ class SettingsStorage {
 
   // ================== Reader Settings ==================
 
-  /// 阅读方向：0=左到右，1=右到左，2=从上到下
+  /// 阅读方向：0=左到右，1=右到左
+  ///
+  /// 第六十八批：此前本项只有「存取」没有「消费」——
+  /// `getReaderDirection()` / `getReaderDirectionSync()` 全仓库**零调用**，
+  /// 设置页也没有对应入口。桌面端 `Setting.LookReadMode`
+  /// （`src/config/setting.py:154`）在 `src/view/read/read_view.py:57`
+  /// 被 `self.stripModel = ReadMode(Setting.LookReadMode.value)` 读取，
+  /// 决定阅读方向。本次把它接到阅读器上（见 `ReaderDirection` 域枚举）。
+  ///
+  /// 第六十八批修复：**去掉了「2=从上到下」**。移动端没有单页的
+  /// 垂直翻页模式（垂直滚动由条状模式承担），保留 2 会让用户选到一个
+  /// 与「左到右」效果完全相同的选项。
   int getReaderDirectionSync() {
     final v = _syncRead(_keyReaderDirection);
     return int.tryParse(v ?? '0') ?? 0;
@@ -118,10 +129,26 @@ class SettingsStorage {
     return int.tryParse(v ?? '0') ?? 0;
   }
 
-  Future<void> setReaderDirection(int direction) =>
-      _storage.write(key: _keyReaderDirection, value: direction.toString());
+  /// 同时写入持久化存储和同步缓存。
+  ///
+  /// 第六十八批修复：此前只写持久化存储，而 `getReaderDirectionSync()`
+  /// 读的是**同步缓存**（`_cache`）—— 与 `setApiBaseUrl` / `setProxyConfig`
+  /// / `setAutoSign` 的既有写法不一致。同步缓存不更新的后果是：设置页
+  /// 改完阅读方向后，**要等到下次冷启动 `populateCache()` 才会生效**。
+  Future<void> setReaderDirection(int direction) async {
+    _cache[_keyReaderDirection] = direction.toString();
+    await _storage.write(key: _keyReaderDirection, value: direction.toString());
+  }
 
   /// 图片质量：0=低，1=中，2=高
+  ///
+  /// 第六十八批：此前同样是「存取分离」——`getImageQuality*()` 零调用。
+  /// 桌面端 `config.ImageQuality`（`src/config/config.py:11`，取值
+  /// `original / low / medium / high`）会进入 **`image-quality` 请求头**
+  /// （`src/tools/tool.py:85`），直接决定服务端返回的图片分辨率。
+  /// 移动端此前把该头写死为 `'original'`
+  /// （`lib/core/api/api_signature.dart:57`），用户设置形同虚设。
+  /// 现由 [imageQualityName] 转换为桌面端同名的字符串取值。
   int getImageQualitySync() {
     final v = _syncRead(_keyImageQuality);
     return int.tryParse(v ?? '2') ?? 2;
@@ -132,10 +159,43 @@ class SettingsStorage {
     return int.tryParse(v ?? '2') ?? 2;
   }
 
-  Future<void> setImageQuality(int quality) =>
-      _storage.write(key: _keyImageQuality, value: quality.toString());
+  /// 同时写入持久化存储和同步缓存。
+  ///
+  /// 第六十八批修复：本项的**唯一消费者**是
+  /// `ApiClient._resolveImageQuality()` → `getImageQualitySync()`
+  /// （`lib/core/api/api_client.dart:185`），它读的是**同步缓存**。
+  /// 此前 `setImageQuality` 只写持久化存储，导致用户改了画质后
+  /// `image-quality` 请求头**要等冷启动才更新** —— 与
+  /// `setApiBaseUrl` / `setProxyConfig` 同一类缺陷（第六十批修过一遍）。
+  Future<void> setImageQuality(int quality) async {
+    _cache[_keyImageQuality] = quality.toString();
+    await _storage.write(key: _keyImageQuality, value: quality.toString());
+  }
+
+  /// 把内部 0/1/2 画质档位翻译成桌面端 `config.ImageQuality` 的字符串取值。
+  ///
+  /// 桌面端 `src/config/config.py:11`：
+  ///   `ImageQuality = "original"  # 画质，original, low, medium, high`
+  ///
+  /// 移动端的 0=低 / 1=中 / 2=高 对应 `low` / `medium` / `original`
+  /// （`original` = 原图，等价于桌面端默认值，也是移动端默认值 2）。
+  static String imageQualityName(int quality) {
+    switch (quality) {
+      case 0:
+        return 'low';
+      case 1:
+        return 'medium';
+      default:
+        return 'original';
+    }
+  }
 
   /// 自动加载下一章节
+  ///
+  /// 第六十八批：此前 `getAutoNextEpisode*()` 零调用。
+  /// 桌面端 `src/view/read/read_tool.py:203` 在翻到最后一页时
+  /// `self.OpenNextEps()` 自动跳到下一章（提示语 `Str.AutoSkipNext`）。
+  /// 现接到阅读器：读到最后一张图时自动切到下一章。
   bool getAutoNextEpisodeSync() {
     final v = _syncRead(_keyAutoNextEpisode);
     return v == 'true';
@@ -146,15 +206,28 @@ class SettingsStorage {
     return v == 'true';
   }
 
-  Future<void> setAutoNextEpisode(bool value) =>
-      _storage.write(key: _keyAutoNextEpisode, value: value.toString());
+  /// 同时写入持久化存储和同步缓存。
+  ///
+  /// 第六十八批修复：此前只写持久化存储，而 `getAutoNextEpisodeSync()`
+  /// 读的是同步缓存 —— 同 `setReaderDirection` / `setImageQuality`。
+  Future<void> setAutoNextEpisode(bool value) async {
+    _cache[_keyAutoNextEpisode] = value.toString();
+    await _storage.write(key: _keyAutoNextEpisode, value: value.toString());
+  }
 
   // ================== Download ==================
 
   Future<String?> getDownloadPath() => _storage.read(key: _keyDownloadPath);
 
-  Future<void> setDownloadPath(String path) =>
-      _storage.write(key: _keyDownloadPath, value: path);
+  /// 同时写入持久化存储和同步缓存。
+  ///
+  /// 第六十八批修复：此前只写持久化存储。`getDownloadPath()` 是异步读
+  /// 持久化存储的（无 Sync 版本），所以这条主要是**保持与其它 setter
+  /// 的写法一致**，避免下一个读者以为写缓存是多余动作。
+  Future<void> setDownloadPath(String path) async {
+    _cache[_keyDownloadPath] = path;
+    await _storage.write(key: _keyDownloadPath, value: path);
+  }
 
   // ================== 搜索屏蔽词 (P2 - 2026-06-06) ==================
 

@@ -21,13 +21,39 @@ class SettingsState {
   final int proxyPort;
   final ThemeMode themeMode;
 
+  /// 第六十八批：阅读方向（0=左到右，1=右到左）
+  final int readerDirection;
+
+  /// 第六十八批：图片画质（0=低，1=中，2=高）
+  final int imageQuality;
+
+  /// 第六十八批：读到最后一页时自动进入下一章
+  final bool autoNextEpisode;
+
+  /// 第六十八批：自定义下载根目录（null = 使用应用默认目录）
+  final String? downloadPath;
+
   const SettingsState({
     this.apiBaseUrl,
     this.proxyType = ProxyType.none,
     this.proxyHost,
     this.proxyPort = 1080,
     this.themeMode = ThemeMode.system,
+    this.readerDirection = 0,
+    this.imageQuality = 2,
+    this.autoNextEpisode = false,
+    this.downloadPath,
   });
+
+  /// 第六十八批修复：`copyWith` 的哨兵值。
+  ///
+  /// `copyWith` 的参数都是可空类型，**无法区分「没传这个参数」与
+  /// 「显式要置 null」**。而「把下载目录恢复默认」正是要置 null：
+  /// `state = state.copyWith(downloadPath: null)` 在旧实现下会被解析为
+  /// 「没传 downloadPath」→ 保留旧值 → **清空目录设置无效**。
+  ///
+  /// 用一个唯一的哨兵对象把两种语义分开。
+  static const Object _unset = Object();
 
   SettingsState copyWith({
     String? apiBaseUrl,
@@ -35,6 +61,10 @@ class SettingsState {
     String? proxyHost,
     int? proxyPort,
     ThemeMode? themeMode,
+    int? readerDirection,
+    int? imageQuality,
+    bool? autoNextEpisode,
+    Object? downloadPath = _unset,
   }) =>
       SettingsState(
         apiBaseUrl: apiBaseUrl ?? this.apiBaseUrl,
@@ -42,6 +72,12 @@ class SettingsState {
         proxyHost: proxyHost ?? this.proxyHost,
         proxyPort: proxyPort ?? this.proxyPort,
         themeMode: themeMode ?? this.themeMode,
+        readerDirection: readerDirection ?? this.readerDirection,
+        imageQuality: imageQuality ?? this.imageQuality,
+        autoNextEpisode: autoNextEpisode ?? this.autoNextEpisode,
+        downloadPath: identical(downloadPath, _unset)
+            ? this.downloadPath
+            : downloadPath as String?,
       );
 }
 
@@ -55,12 +91,23 @@ class SettingsNotifier extends StateNotifier<SettingsState> {
     final proxy = await _storage.getProxyConfig();
     final theme = await _storage.getThemeMode();
 
+    // 第六十八批：把此前「存了但没人读」的 4 项设置一并载入，
+    // 让设置页能显示当前值、并把用户选择写回去。
+    final readerDirection = await _storage.getReaderDirection();
+    final imageQuality = await _storage.getImageQuality();
+    final autoNextEpisode = await _storage.getAutoNextEpisode();
+    final downloadPath = await _storage.getDownloadPath();
+
     state = SettingsState(
       apiBaseUrl: url,
       proxyType: proxy?.type ?? ProxyType.none,
       proxyHost: proxy?.host,
       proxyPort: proxy?.port ?? 1080,
       themeMode: theme,
+      readerDirection: readerDirection,
+      imageQuality: imageQuality,
+      autoNextEpisode: autoNextEpisode,
+      downloadPath: downloadPath,
     );
   }
 
@@ -99,6 +146,38 @@ class SettingsNotifier extends StateNotifier<SettingsState> {
   Future<void> setThemeMode(ThemeMode mode) async {
     await _storage.setThemeMode(mode);
     state = state.copyWith(themeMode: mode);
+  }
+
+  /// 第六十八批：设置阅读方向（0=左到右，1=右到左）
+  Future<void> setReaderDirection(int direction) async {
+    await _storage.setReaderDirection(direction);
+    state = state.copyWith(readerDirection: direction);
+  }
+
+  /// 第六十八批：设置图片画质（0=低，1=中，2=高）
+  Future<void> setImageQuality(int quality) async {
+    await _storage.setImageQuality(quality);
+    state = state.copyWith(imageQuality: quality);
+  }
+
+  /// 第六十八批：是否在读到最后一张图时自动进入下一章
+  Future<void> setAutoNextEpisode(bool value) async {
+    await _storage.setAutoNextEpisode(value);
+    state = state.copyWith(autoNextEpisode: value);
+  }
+
+  /// 第六十八批：设置自定义下载根目录
+  ///
+  /// 传空串表示恢复默认（应用文档目录下的 `downloads/`）。
+  Future<void> setDownloadPath(String path) async {
+    final trimmed = path.trim();
+    if (trimmed.isEmpty) {
+      await _storage.setDownloadPath('');
+      state = state.copyWith(downloadPath: null);
+      return;
+    }
+    await _storage.setDownloadPath(trimmed);
+    state = state.copyWith(downloadPath: trimmed);
   }
 
   Future<void> clearCache() async {
@@ -179,8 +258,42 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
           const Divider(),
 
+          // 第六十八批：阅读设置
+          // 这 4 项此前「存了但没人读」—— 现在既能在设置页改，也真正被消费。
+          const _SectionHeader(title: '阅读'),
+          ListTile(
+            leading: const Icon(Icons.swap_horiz),
+            title: const Text('阅读方向'),
+            subtitle: Text(_readerDirectionLabel(settings.readerDirection)),
+            onTap: () => _showReaderDirectionDialog(context),
+          ),
+          ListTile(
+            leading: const Icon(Icons.image_outlined),
+            title: const Text('图片画质'),
+            subtitle: Text(_imageQualityLabel(settings.imageQuality)),
+            onTap: () => _showImageQualityDialog(context),
+          ),
+          SwitchListTile(
+            secondary: const Icon(Icons.skip_next),
+            title: const Text('自动下一章'),
+            subtitle: const Text('读到最后一页时自动进入下一章'),
+            value: settings.autoNextEpisode,
+            onChanged: (value) =>
+                ref.read(settingsScreenProvider.notifier).setAutoNextEpisode(value),
+          ),
+
+          const Divider(),
+
           // 存储
           const _SectionHeader(title: '存储'),
+          ListTile(
+            leading: const Icon(Icons.folder_outlined),
+            title: const Text('下载目录'),
+            subtitle: Text(settings.downloadPath?.isNotEmpty == true
+                ? settings.downloadPath!
+                : '默认（应用数据目录）'),
+            onTap: () => _showDownloadPathDialog(context),
+          ),
           ListTile(
             leading: const Icon(Icons.delete_sweep),
             title: const Text(AppStrings.clearCache),
@@ -281,6 +394,136 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       case ThemeMode.system:
         return AppStrings.themeSystem;
     }
+  }
+
+  /// 第六十八批：阅读方向标签
+  ///
+  /// 移动端只有「左到右 / 右到左」两种单页方向 —— 条状模式本身就是
+  /// 垂直滚动，方向由布局本身决定。
+  ///
+  /// 第六十八批修复：**移除了「从上到下」选项**。此前它被写进
+  /// `SettingsStorage` 的注释（0=左到右，1=右到左，2=从上到下）并在
+  /// 设置页作为可选项展示，但阅读器只判断 `_readerDirection == 1`，
+  /// 选 2 的效果与选 0 **完全相同** —— 一个「点了没反应」的选项。
+  /// 桌面端的 `ReadMode.UpDown`（`src/view/read/read_enum.py:14`）
+  /// 是独立的阅读模式，移动端对应的是条状模式，不是这个选项。
+  String _readerDirectionLabel(int direction) {
+    switch (direction) {
+      case 1:
+        return '右到左';
+      default:
+        return '左到右';
+    }
+  }
+
+  /// 第六十八批：画质标签
+  ///
+  /// 与桌面端 `config.ImageQuality` 的取值语义一致
+  /// （`original` = 原图 / `high` = 高）。
+  String _imageQualityLabel(int quality) {
+    switch (quality) {
+      case 0:
+        return '低（省流量）';
+      case 1:
+        return '中';
+      default:
+        return '高（原始画质）';
+    }
+  }
+
+  /// 第六十八批：阅读方向选择对话框
+  void _showReaderDirectionDialog(BuildContext context) {
+    showDialog(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: const Text('阅读方向'),
+        children: [
+          RadioGroup<int>(
+            groupValue: ref.read(settingsScreenProvider).readerDirection,
+            onChanged: (value) {
+              ref
+                  .read(settingsScreenProvider.notifier)
+                  .setReaderDirection(value!);
+              Navigator.pop(context);
+            },
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              // 第六十八批修复：只提供 0 / 1 两项（移除了无效果的「从上到下」）。
+              children: [0, 1].map((dir) {
+                return RadioListTile<int>(
+                  value: dir,
+                  title: Text(_readerDirectionLabel(dir)),
+                );
+              }).toList(),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 第六十八批：画质选择对话框
+  void _showImageQualityDialog(BuildContext context) {
+    showDialog(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: const Text('图片画质'),
+        children: [
+          RadioGroup<int>(
+            groupValue: ref.read(settingsScreenProvider).imageQuality,
+            onChanged: (value) {
+              ref
+                  .read(settingsScreenProvider.notifier)
+                  .setImageQuality(value!);
+              Navigator.pop(context);
+            },
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [0, 1, 2].map((q) {
+                return RadioListTile<int>(
+                  value: q,
+                  title: Text(_imageQualityLabel(q)),
+                );
+              }).toList(),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 第六十八批：下载目录选择对话框
+  void _showDownloadPathDialog(BuildContext context) {
+    final controller = TextEditingController(
+      text: ref.read(settingsScreenProvider).downloadPath ?? '',
+    );
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('下载目录'),
+        content: TextField(
+          controller: controller,
+          decoration: const InputDecoration(
+            hintText: '留空则使用应用默认目录',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text(AppStrings.cancel),
+          ),
+          FilledButton(
+            onPressed: () {
+              ref
+                  .read(settingsScreenProvider.notifier)
+                  .setDownloadPath(controller.text);
+              Navigator.pop(context);
+            },
+            child: const Text(AppStrings.confirm),
+          ),
+        ],
+      ),
+    );
   }
 
   void _showApiUrlDialog(BuildContext context) {

@@ -162,6 +162,12 @@ class _AuthInterceptor extends Interceptor {
       final signed = ApiSignature.buildHeaders(
         path: signedPath,
         method: method,
+        // 第六十八批：画质此前写死为 'original'，用户设置里的
+        // `image_quality` 从无消费者。现把设置里的档位翻译成桌面端
+        // `config.ImageQuality` 的同名取值（low / medium / original）。
+        imageQualityOverride: SettingsStorage.imageQualityName(
+          _resolveImageQuality(),
+        ),
       );
       signed.forEach((key, value) {
         options.headers[key] = value;
@@ -169,6 +175,17 @@ class _AuthInterceptor extends Interceptor {
     }
 
     handler.next(options);
+  }
+
+  /// 读取当前生效的画质档位（同步读缓存）。
+  ///
+  /// 取不到时回退到「高 (=2 → original)」，与桌面端默认一致。
+  int _resolveImageQuality() {
+    try {
+      return SettingsStorageHolder.instance.getImageQualitySync();
+    } on StateError {
+      return 2;
+    }
   }
 
   /// 从 RequestOptions 中还原出桌面端参与签名的相对路径。

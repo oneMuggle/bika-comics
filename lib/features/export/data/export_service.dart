@@ -4,6 +4,8 @@ import 'package:archive/archive_io.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../../../core/utils/download_root.dart';
+
 /// 导出格式
 enum ExportFormat {
   zip, // ZIP 压缩
@@ -76,13 +78,13 @@ class ExportResult {
 /// 本期只覆盖「ZIP 打包 + 系统分享」这一核心移动端场景。
 class ExportService {
   /// 已下载漫画在沙箱里的根目录
+  ///
+  /// 第六十八批：此前硬编码 `${appDocumentsDir}/downloads`，
+  /// 用户设置的 `download_path` 从无消费者，且与下载器各写一份容易漂移。
+  /// 现与下载器共用 `DownloadRootResolver.resolve()` —— 保证「下载到哪」
+  /// 与「导出从哪读」永远是同一个目录。
   Future<Directory> getDownloadRoot() async {
-    final appDir = await getApplicationDocumentsDirectory();
-    final dir = Directory('${appDir.path}/downloads');
-    if (!dir.existsSync()) {
-      await dir.create(recursive: true);
-    }
-    return dir;
+    return DownloadRootResolver.resolve();
   }
 
   /// 临时导出目录（用于 ZIP 中转）

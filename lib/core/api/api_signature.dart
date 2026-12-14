@@ -54,6 +54,11 @@ class ApiSignature {
   static const String appPlatform = 'android';
 
   /// 桌面端 `config.ImageQuality`
+  ///
+  /// 第六十八批：这个值此前是**写死的**，而设置页里明明存了一份
+  /// `image_quality`（`SettingsStorage.getImageQuality()`）却从无消费者。
+  /// 现在由调用方通过 `buildHeaders(imageQualityOverride:)` 传入用户设置；
+  /// 本常量保留为默认值（等价于桌面端 `config.py:11` 的初始值）。
   static const String imageQuality = 'original';
 
   /// 桌面端 `config.Agent`
@@ -227,6 +232,7 @@ class ApiSignature {
     String? time,
     String? nonce,
     String apiKeyOverride = apiKey,
+    String imageQualityOverride = imageQuality,
   }) {
     final t = time ?? currentTimestamp();
     final n = nonce ?? generateNonce();
@@ -248,7 +254,7 @@ class ApiSignature {
       'nonce': n,
       'signature': signature,
       'app-version': appVersion,
-      'image-quality': imageQuality,
+      'image-quality': imageQualityOverride,
       'app-platform': appPlatform,
       'app-build-version': appBuildVersion,
       'user-agent': userAgent,

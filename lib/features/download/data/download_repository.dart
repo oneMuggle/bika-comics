@@ -5,10 +5,10 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:drift/drift.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:path_provider/path_provider.dart';
 
 import '../../../core/api/api_client.dart';
 import '../../../core/db/database.dart';
+import '../../../core/utils/download_root.dart';
 import '../../comic/data/comic_repository.dart';
 
 /// 下载状态枚举
@@ -496,8 +496,11 @@ class DownloadRepository {
     }
 
     // 获取本地保存路径
-    final appDir = await getApplicationDocumentsDirectory();
-    final savePath = '${appDir.path}/downloads/${task.comicId}';
+    // 第六十八批：此前硬编码 `${appDir.path}/downloads/...`，
+    // 用户设置的 `download_path` 从无消费者。现统一走
+    // `DownloadRootResolver`，与导出服务共用同一个根目录。
+    final root = await DownloadRootResolver.resolve();
+    final savePath = '${root.path}/${task.comicId}';
     await Directory(savePath).create(recursive: true);
 
     // 遍历下载所有待下载章节
